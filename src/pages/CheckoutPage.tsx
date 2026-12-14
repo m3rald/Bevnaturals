@@ -29,6 +29,10 @@ import { Link, useRouter } from '../lib/router';
 import { OrderReceiptCard } from '../components/OrderReceiptCard';
 import { PromoCountdownCard, useLivePromoSnapshot } from '../components/PromoCountdownCard';
 import { saveManualOrderToCache } from '../lib/manual-history-cache';
+import {
+  persistOrderToFirestore,
+  recordOrderCodeCopyInFirestore,
+} from '../lib/orders.client';
 import type { Order } from '../lib/types';
 
 interface PaystackV2Instance {
@@ -81,6 +85,7 @@ async function ensurePaystackV2Loaded(timeoutMs = 3500): Promise<boolean> {
 }
 
 const MANUAL_WAIT_SECONDS = 60;
+const CHECKOUT_SESSION_KEY = 'bn_checkout_session_v1';
 
 type CheckoutStage = 'contact' | 'delivery' | 'payment';
 
@@ -92,37 +97,102 @@ type ManualPhase =
   | 'copy_code'
   | 'submit_proof';
 
+interface PersistedCheckoutSession {
+  checkoutStage?: CheckoutStage;
+  fullName?: string;
+  email?: string;
+  phone?: string;
+  regionId?: ShippingRegionId;
+  state?: string;
+  methodId?: ShippingMethodId;
+  city?: string;
+  address?: string;
+  note?: string;
+  opaySenderName?: string;
+  manualPhase?: ManualPhase;
+  countdownEndsAt?: number | null;
+  paymentMadeChecked?: boolean;
+  completedOrder?: Order | null;
+}
+
+function loadCheckoutSession(): PersistedCheckoutSession {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.sessionStorage.getItem(CHECKOUT_SESSION_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as PersistedCheckoutSession) : {};
+  } catch {
+    return {};
+  }
+}
+
 export function CheckoutPage() {
   const { items, subtotalNgn, clearBag } = useStore();
   const { navigate, search } = useRouter();
   useLivePromoSnapshot();
   const promo = calculatePromoDiscount(subtotalNgn);
 
+  const initialSession = useMemo(() => {
+    const saved = loadCheckoutSession();
+    // If customer added new items to bag after finishing an earlier order, start fresh checkout
+    if (items.length > 0 && saved.completedOrder) {
+      return {
+        ...saved,
+        checkoutStage: 'contact' as CheckoutStage,
+        manualPhase: 'idle' as ManualPhase,
+        countdownEndsAt: null,
+        paymentMadeChecked: false,
+        completedOrder: null,
+      };
+    }
+    return saved;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   // Paystack remains intact under the hood but is masked from plain sight unless explicitly enabled
   const usePaystackGateway =
     storeConfig.paystack.enabled || new URLSearchParams(search).get('gateway') === 'paystack';
 
   // Link-to-link outer stage: 1. Contact -> 2. Delivery & Shipping -> 3. Payment
-  const [checkoutStage, setCheckoutStage] = useState<CheckoutStage>('contact');
+  const [checkoutStage, setCheckoutStage] = useState<CheckoutStage>(
+    initialSession.checkoutStage || 'contact'
+  );
 
-  const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('');
-  const [phone, setPhone] = useState('');
+  const [fullName, setFullName] = useState(initialSession.fullName || '');
+  const [email, setEmail] = useState(initialSession.email || '');
+  const [phone, setPhone] = useState(initialSession.phone || '');
 
-  const [regionId, setRegionId] = useState<ShippingRegionId>('ibadan');
-  const [state, setState] = useState<string>(SHIPPING_REGIONS[0].states[0]);
-  const [methodId, setMethodId] = useState<ShippingMethodId>(SHIPPING_REGIONS[0].methods[0].id);
-  const [city, setCity] = useState('Ibadan');
-  const [address, setAddress] = useState('Ibadan Studio Pick Up');
-  const [note, setNote] = useState('');
+  const [regionId, setRegionId] = useState<ShippingRegionId>(initialSession.regionId || 'ibadan');
+  const [state, setState] = useState<string>(
+    initialSession.state || SHIPPING_REGIONS[0].states[0]
+  );
+  const [methodId, setMethodId] = useState<ShippingMethodId>(
+    initialSession.methodId || SHIPPING_REGIONS[0].methods[0].id
+  );
+  const [city, setCity] = useState(initialSession.city ?? 'Ibadan');
+  const [address, setAddress] = useState(initialSession.address ?? 'Ibadan Studio Pick Up');
+  const [note, setNote] = useState(initialSession.note || '');
 
   // Link-to-link sequential manual OPay checkout state
   const paymentSectionRef = useRef<HTMLElement | null>(null);
-  const [opaySenderName, setOpaySenderName] = useState('');
-  const [manualPhase, setManualPhase] = useState<ManualPhase>('idle');
-  const [waitSecondsLeft, setWaitSecondsLeft] = useState(MANUAL_WAIT_SECONDS);
-  const [paymentMadeChecked, setPaymentMadeChecked] = useState(false);
-  const [completedOrder, setCompletedOrder] = useState<Order | null>(null);
+  const [opaySenderName, setOpaySenderName] = useState(initialSession.opaySenderName || '');
+  const [manualPhase, setManualPhase] = useState<ManualPhase>(initialSession.manualPhase || 'idle');
+  const [countdownEndsAt, setCountdownEndsAt] = useState<number | null>(
+    initialSession.countdownEndsAt ?? null
+  );
+  const [waitSecondsLeft, setWaitSecondsLeft] = useState<number>(() => {
+    if (initialSession.manualPhase === 'countdown' && initialSession.countdownEndsAt) {
+      return Math.max(0, Math.ceil((initialSession.countdownEndsAt - Date.now()) / 1000));
+    }
+    return MANUAL_WAIT_SECONDS;
+  });
+  const [paymentMadeChecked, setPaymentMadeChecked] = useState(
+    Boolean(initialSession.paymentMadeChecked)
+  );
+  const [completedOrder, setCompletedOrder] = useState<Order | null>(
+    initialSession.completedOrder || null
+  );
 
   const [submitting, setSubmitting] = useState(false);
   const [verifyingPending, setVerifyingPending] = useState(false);
@@ -134,22 +204,63 @@ export function CheckoutPage() {
   } | null>(null);
 
   useEffect(() => {
-    if (manualPhase !== 'countdown') return;
-    if (waitSecondsLeft <= 0) {
-      setManualPhase('confirm');
-      return;
+    try {
+      const payload: PersistedCheckoutSession = {
+        checkoutStage,
+        fullName,
+        email,
+        phone,
+        regionId,
+        state,
+        methodId,
+        city,
+        address,
+        note,
+        opaySenderName,
+        manualPhase,
+        countdownEndsAt,
+        paymentMadeChecked,
+        completedOrder,
+      };
+      window.sessionStorage.setItem(CHECKOUT_SESSION_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage restrictions
     }
-    const timer = window.setInterval(() => {
-      setWaitSecondsLeft((prev) => {
-        if (prev <= 1) {
-          setManualPhase('confirm');
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+  }, [
+    checkoutStage,
+    fullName,
+    email,
+    phone,
+    regionId,
+    state,
+    methodId,
+    city,
+    address,
+    note,
+    opaySenderName,
+    manualPhase,
+    countdownEndsAt,
+    paymentMadeChecked,
+    completedOrder,
+  ]);
+
+  useEffect(() => {
+    if (manualPhase !== 'countdown') return;
+    const target = countdownEndsAt ?? Date.now() + MANUAL_WAIT_SECONDS * 1000;
+    if (!countdownEndsAt) setCountdownEndsAt(target);
+
+    const updateRemaining = () => {
+      const secs = Math.max(0, Math.ceil((target - Date.now()) / 1000));
+      setWaitSecondsLeft(secs);
+      if (secs <= 0) {
+        setManualPhase('confirm');
+      }
+    };
+
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 500);
     return () => window.clearInterval(timer);
-  }, [manualPhase, waitSecondsLeft]);
+  }, [manualPhase, countdownEndsAt]);
 
   const activeRegion = useMemo(
     () => findRegionById(regionId) || SHIPPING_REGIONS[0],
@@ -290,6 +401,13 @@ export function CheckoutPage() {
       };
       saveManualOrderToCache(locallySavedOrder);
       setCompletedOrder(locallySavedOrder);
+
+      if (completedOrder.verificationCode) {
+        void recordOrderCodeCopyInFirestore(
+          completedOrder.orderNumber,
+          completedOrder.verificationCode
+        ).catch((err) => console.error(err));
+      }
 
       try {
         const res = await fetch(
@@ -446,9 +564,16 @@ export function CheckoutPage() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reference }),
     });
-    const data = (await res.json()) as { verified?: boolean; error?: string };
+    const data = (await res.json()) as { verified?: boolean; order?: Order; error?: string };
     if (!res.ok || !data.verified) {
       throw new Error(data.error || 'Payment could not be verified.');
+    }
+    if (data.order) {
+      try {
+        await persistOrderToFirestore(data.order);
+      } catch (cloudErr) {
+        console.error(cloudErr);
+      }
     }
     clearBag();
     navigate(`/order/${encodeURIComponent(orderNumber)}`);
@@ -566,6 +691,7 @@ export function CheckoutPage() {
       // ignore clipboard restrictions in embedded previews so flow never gets stuck
     }
     setError('');
+    setCountdownEndsAt(Date.now() + MANUAL_WAIT_SECONDS * 1000);
     setWaitSecondsLeft(MANUAL_WAIT_SECONDS);
     setPaymentMadeChecked(false);
     setManualPhase('countdown');
@@ -613,6 +739,12 @@ export function CheckoutPage() {
         throw new Error(data.error || 'Unable to submit your order right now.');
       }
 
+      saveManualOrderToCache(data.order);
+      try {
+        await persistOrderToFirestore(data.order);
+      } catch (cloudErr) {
+        console.error(cloudErr);
+      }
       setCompletedOrder(data.order);
       clearBag();
       setManualPhase('copy_code');

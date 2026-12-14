@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useStore } from '../lib/cart-context';
 import { Link, useRouter } from '../lib/router';
 import { OrderReceiptCard } from '../components/OrderReceiptCard';
+import { persistOrderToFirestore } from '../lib/orders.client';
 import type { Order } from '../lib/types';
 
 export function OrderThankYouPage({ orderNumber }: { orderNumber: string }) {
@@ -37,6 +38,25 @@ export function OrderThankYouPage({ orderNumber }: { orderNumber: string }) {
         const data = (await res.json()) as { order?: Order; error?: string };
         if (!res.ok || !data.order) {
           throw new Error(data.error || 'Order receipt could not be loaded.');
+        }
+        const syncedKey = `bn_cloud_synced_${data.order.orderNumber}`;
+        const alreadySynced = (() => {
+          try {
+            return window.sessionStorage.getItem(syncedKey) === '1';
+          } catch {
+            return false;
+          }
+        })();
+        if (!alreadySynced && data.order.status === 'paid') {
+          void persistOrderToFirestore(data.order)
+            .then(() => {
+              try {
+                window.sessionStorage.setItem(syncedKey, '1');
+              } catch {
+                // ignore storage restrictions
+              }
+            })
+            .catch((cloudErr) => console.error(cloudErr));
         }
         if (active) setOrder(data.order);
       } catch (err) {

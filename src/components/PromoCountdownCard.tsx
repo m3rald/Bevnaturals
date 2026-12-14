@@ -6,11 +6,16 @@ export function useLivePromoSnapshot(): PromoSnapshot {
   const [snapshot, setSnapshot] = useState<PromoSnapshot>(() => getPromoSnapshot());
 
   useEffect(() => {
+    if (snapshot.phase === 'ended') return;
     const id = window.setInterval(() => {
-      setSnapshot(getPromoSnapshot());
+      const next = getPromoSnapshot();
+      setSnapshot(next);
+      if (next.phase === 'ended') {
+        window.clearInterval(id);
+      }
     }, 1000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [snapshot.phase]);
 
   return snapshot;
 }

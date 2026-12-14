@@ -1,0 +1,245 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Global Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email in ['oplafem10@gmail.com', 'adereb18@gmail.com'] ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints (synchronized with firebase-blueprint.json) ---
+    function isValidCustomer(c) {
+      return c is map &&
+        c.keys().hasAll(['fullName', 'email', 'phone']) &&
+        c.keys().hasOnly(['fullName', 'email', 'phone']) &&
+        c.fullName is string && c.fullName.size() >= 2 && c.fullName.size() <= 120 &&
+        c.email is string && c.email.size() >= 3 && c.email.size() <= 160 &&
+        c.phone is string && c.phone.size() >= 7 && c.phone.size() <= 40;
+    }
+
+    function isValidShipping(s) {
+      return s is map &&
+        s.keys().hasAll(['address', 'city', 'state', 'note']) &&
+        s.keys().hasOnly([
+          'address',
+          'city',
+          'state',
+          'regionId',
+          'regionLabel',
+          'methodId',
+          'methodLabel',
+          'note'
+        ]) &&
+        s.address is string && s.address.size() >= 1 && s.address.size() <= 300 &&
+        s.city is string && s.city.size() >= 1 && s.city.size() <= 100 &&
+        s.state is string && s.state.size() >= 1 && s.state.size() <= 80 &&
+        s.note is string && s.note.size() <= 500 &&
+        (!('regionId' in s) || (s.regionId is string && s.regionId.size() <= 40)) &&
+        (!('regionLabel' in s) || (s.regionLabel is string && s.regionLabel.size() <= 120)) &&
+        (!('methodId' in s) || (s.methodId is string && s.methodId.size() <= 40)) &&
+        (!('methodLabel' in s) || (s.methodLabel is string && s.methodLabel.size() <= 120));
+    }
+
+    function isValidOrderItem(item) {
+      return item is map &&
+        item.keys().hasAll([
+          'productId',
+          'productName',
+          'variantId',
+          'sizeLabel',
+          'unitPriceNgn',
+          'quantity',
+          'lineTotalNgn'
+        ]) &&
+        item.keys().hasOnly([
+          'productId',
+          'productName',
+          'variantId',
+          'sizeLabel',
+          'unitPriceNgn',
+          'quantity',
+          'lineTotalNgn'
+        ]) &&
+        item.productId is string && item.productId.size() >= 1 && item.productId.size() <= 80 &&
+        item.productName is string && item.productName.size() >= 1 && item.productName.size() <= 160 &&
+        item.variantId is string && item.variantId.size() >= 1 && item.variantId.size() <= 80 &&
+        item.sizeLabel is string && item.sizeLabel.size() >= 1 && item.sizeLabel.size() <= 60 &&
+        item.unitPriceNgn is number && item.unitPriceNgn >= 0 && item.unitPriceNgn <= 10000000 &&
+        item.quantity is int && item.quantity >= 1 && item.quantity <= 50 &&
+        item.lineTotalNgn is number && item.lineTotalNgn >= 0 && item.lineTotalNgn <= 50000000;
+    }
+
+    function isValidOrder(data, orderId) {
+      return data is map &&
+        data.keys().hasAll([
+          'id',
+          'orderNumber',
+          'createdAt',
+          'updatedAt',
+          'clientCreatedAt',
+          'status',
+          'paymentMethod',
+          'paymentReference',
+          'paymentChannel',
+          'customer',
+          'shipping',
+          'items',
+          'subtotalNgn',
+          'discountNgn',
+          'deliveryFeeNgn',
+          'totalNgn',
+          'studioNote',
+          'source'
+        ]) &&
+        data.keys().hasOnly([
+          'id',
+          'orderNumber',
+          'createdAt',
+          'updatedAt',
+          'clientCreatedAt',
+          'status',
+          'paymentMethod',
+          'paymentReference',
+          'paymentChannel',
+          'customer',
+          'shipping',
+          'items',
+          'subtotalNgn',
+          'discountNgn',
+          'discountLabel',
+          'deliveryFeeNgn',
+          'totalNgn',
+          'studioNote',
+          'verificationCode',
+          'codeCopiedAt',
+          'source'
+        ]) &&
+        data.id is string && data.id == orderId && data.id.size() <= 64 && data.id.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.orderNumber is string && data.orderNumber == orderId && data.orderNumber.size() <= 64 && data.orderNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.clientCreatedAt is string && data.clientCreatedAt.size() >= 1 && data.clientCreatedAt.size() <= 64 &&
+        data.status is string && data.status.size() <= 32 && data.status in ['awaiting_payment', 'paid', 'preparing', 'shipped'] &&
+        data.paymentMethod is string && data.paymentMethod.size() <= 24 && data.paymentMethod in ['opay', 'paystack'] &&
+        data.paymentReference is string && data.paymentReference.size() >= 1 && data.paymentReference.size() <= 120 && data.paymentReference.matches('^[a-zA-Z0-9_.\\-]+$') &&
+        data.paymentChannel is string && data.paymentChannel.size() >= 1 && data.paymentChannel.size() <= 160 &&
+        isValidCustomer(data.customer) &&
+        isValidShipping(data.shipping) &&
+        data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && isValidOrderItem(data.items[0]) &&
+        data.subtotalNgn is number && data.subtotalNgn >= 0 && data.subtotalNgn <= 100000000 &&
+        data.discountNgn is number && data.discountNgn >= 0 && data.discountNgn <= 100000000 &&
+        (!('discountLabel' in data) || (data.discountLabel is string && data.discountLabel.size() <= 160)) &&
+        data.deliveryFeeNgn is number && data.deliveryFeeNgn >= 0 && data.deliveryFeeNgn <= 10000000 &&
+        data.totalNgn is number && data.totalNgn >= 0 && data.totalNgn <= 100000000 &&
+        data.studioNote is string && data.studioNote.size() <= 500 &&
+        (!('verificationCode' in data) || (data.verificationCode is string && data.verificationCode.size() <= 16 && data.verificationCode.matches('^[A-Z0-9]*$'))) &&
+        (!('codeCopiedAt' in data) || (data.codeCopiedAt is string && data.codeCopiedAt.size() <= 64)) &&
+        data.source is string && data.source.size() <= 24 && data.source in ['store', 'paystack'];
+    }
+
+    function isValidOrderCodeCopy(data, orderNumber) {
+      return data is map &&
+        data.keys().hasAll(['orderNumber', 'verificationCode', 'copiedAt']) &&
+        data.keys().hasOnly(['orderNumber', 'verificationCode', 'copiedAt']) &&
+        data.orderNumber is string && data.orderNumber == orderNumber && data.orderNumber.size() <= 64 && data.orderNumber.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.verificationCode is string && data.verificationCode.size() >= 4 && data.verificationCode.size() <= 16 && data.verificationCode.matches('^[A-Z0-9]+$') &&
+        data.copiedAt is timestamp;
+    }
+
+    // --- Collection: /orders/{orderNumber} ---
+    match /orders/{orderNumber} {
+      // Guest checkout order creation: strict schema, server timestamps, valid initial payment state
+      allow create: if
+        isValidId(orderNumber) &&
+        isValidOrder(incoming(), orderNumber) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            incoming().paymentMethod == 'opay' &&
+            incoming().status == 'awaiting_payment' &&
+            ('verificationCode' in incoming()) &&
+            incoming().verificationCode.size() == 4
+          ) ||
+          (
+            incoming().paymentMethod == 'paystack' &&
+            incoming().status in ['awaiting_payment', 'paid']
+          )
+        );
+
+      // Strict PII isolation: only verified store admins can read or list orders
+      allow get: if isValidId(orderNumber) && isAdmin();
+      allow list: if isAdmin() && existing().orderNumber is string;
+
+      // Admin-only updates with terminal state guard + admin override + affectedKeys allowlist
+      allow update: if
+        isValidId(orderNumber) &&
+        isAdmin() &&
+        isValidOrder(incoming(), orderNumber) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().orderNumber == existing().orderNumber &&
+        incoming().id == existing().id &&
+        incoming().updatedAt == request.time &&
+        (existing().status != 'shipped' || isAdmin()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status',
+          'deliveryFeeNgn',
+          'totalNgn',
+          'studioNote',
+          'codeCopiedAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isValidId(orderNumber) && isAdmin();
+    }
+
+    // --- Collection: /order_code_copies/{orderNumber} ---
+    match /order_code_copies/{orderNumber} {
+      allow create: if
+        isValidId(orderNumber) &&
+        isValidOrderCodeCopy(incoming(), orderNumber) &&
+        incoming().copiedAt == request.time &&
+        exists(/databases/$(database)/documents/orders/$(orderNumber)) &&
+        get(/databases/$(database)/documents/orders/$(orderNumber)).data.verificationCode == incoming().verificationCode;
+
+      allow get: if isValidId(orderNumber) && isAdmin();
+      allow list: if isAdmin() && existing().orderNumber is string;
+      allow update, delete: if false;
+    }
+
+    // --- Collection: /admins/{uid} ---
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
+      allow list, create, update, delete: if false;
+    }
+  }
+}

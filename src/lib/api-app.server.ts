@@ -566,7 +566,7 @@ export function createApiApp(): express.Express {
       const byKey = new Map<string, Order>();
 
       for (const ord of localOrders) {
-        const includeManual = ord.paymentMethod === 'opay' && Boolean(ord.codeCopiedAt);
+        const includeManual = ord.paymentMethod === 'opay';
         const includePaid = ord.paymentMethod !== 'opay' && ord.status !== 'awaiting_payment';
         if (includeManual || includePaid) {
           byKey.set(ord.paymentReference || ord.orderNumber, ord);
@@ -599,9 +599,7 @@ export function createApiApp(): express.Express {
       const body = req.body as { orders?: Order[] };
       const incoming = Array.isArray(body?.orders) ? body.orders : [];
       const merged = await upsertManualOrdersBatch(incoming);
-      const manualOnly = merged.filter(
-        (ord) => ord.paymentMethod === 'opay' && Boolean(ord.codeCopiedAt)
-      );
+      const manualOnly = merged.filter((ord) => ord.paymentMethod === 'opay');
       res.json({ orders: manualOnly });
     } catch (err) {
       console.error('Manual order history sync error:', err);

@@ -1,0 +1,201 @@
+{
+  "entities": {
+    "Order": {
+      "title": "Order",
+      "description": "A Bev Naturals customer order placed via manual OPay transfer or Paystack checkout.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Unique order identifier matching orderNumber."
+        },
+        "orderNumber": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Human-readable order number (e.g. BN-1041-XXXX)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the order was recorded in Firestore."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the order was last updated."
+        },
+        "clientCreatedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO-8601 timestamp when the order was initiated."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["awaiting_payment", "paid", "preparing", "shipped"],
+          "maxLength": 32,
+          "description": "Fulfillment and payment status of the order."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "enum": ["opay", "paystack"],
+          "maxLength": 24,
+          "description": "Payment channel used for checkout."
+        },
+        "paymentReference": {
+          "type": "string",
+          "maxLength": 120,
+          "pattern": "^[a-zA-Z0-9_.\\-]+$",
+          "description": "Payment reference code."
+        },
+        "paymentChannel": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Descriptive payment channel label."
+        },
+        "customer": {
+          "type": "object",
+          "description": "Customer contact details (PII restricted to admins)."
+        },
+        "shipping": {
+          "type": "object",
+          "description": "Delivery destination and selected shipping option (PII restricted to admins)."
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded list of purchased botanical haircare items (1 to 50 items)."
+        },
+        "subtotalNgn": {
+          "type": "number",
+          "description": "Subtotal in Nigerian Naira before discount and delivery."
+        },
+        "discountNgn": {
+          "type": "number",
+          "description": "Promo discount amount in Nigerian Naira."
+        },
+        "discountLabel": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Applied promotional discount label."
+        },
+        "deliveryFeeNgn": {
+          "type": "number",
+          "description": "Shipping fee in Nigerian Naira."
+        },
+        "totalNgn": {
+          "type": "number",
+          "description": "Final total payable in Nigerian Naira."
+        },
+        "studioNote": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Internal studio fulfillment note."
+        },
+        "verificationCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]*$",
+          "description": "4-letter customer verification code for manual OPay transfers."
+        },
+        "codeCopiedAt": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "ISO timestamp if customer copied the verification code prior to upload."
+        },
+        "source": {
+          "type": "string",
+          "enum": ["store", "paystack"],
+          "maxLength": 24,
+          "description": "Originating source of the order record."
+        }
+      },
+      "required": [
+        "id",
+        "orderNumber",
+        "createdAt",
+        "updatedAt",
+        "clientCreatedAt",
+        "status",
+        "paymentMethod",
+        "paymentReference",
+        "paymentChannel",
+        "customer",
+        "shipping",
+        "items",
+        "subtotalNgn",
+        "discountNgn",
+        "deliveryFeeNgn",
+        "totalNgn",
+        "studioNote",
+        "source"
+      ]
+    },
+    "OrderCodeCopy": {
+      "title": "OrderCodeCopy",
+      "description": "Tracks when a guest customer copies their 4-letter OPay verification code.",
+      "type": "object",
+      "properties": {
+        "orderNumber": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Referenced order number."
+        },
+        "verificationCode": {
+          "type": "string",
+          "maxLength": 16,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "4-letter verification code copied by the customer."
+        },
+        "copiedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the verification code was copied."
+        }
+      },
+      "required": ["orderNumber", "verificationCode", "copiedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized store owner or admin UID allowed to read and manage orders.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Verified administrator email."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"],
+          "maxLength": 16,
+          "description": "Administrator role."
+        }
+      },
+      "required": ["email", "role"]
+    }
+  },
+  "firestore": {
+    "/orders/{orderNumber}": {
+      "schema": {
+        "$ref": "#/entities/Order"
+      },
+      "description": "Customer purchase records for Bev Naturals. Guest customers can create valid orders; only verified store admins can read, list, update, or delete orders."
+    },
+    "/order_code_copies/{orderNumber}": {
+      "schema": {
+        "$ref": "#/entities/OrderCodeCopy"
+      },
+      "description": "Records when a customer clicks Copy 4-Letter Code for an existing OPay order."
+    },
+    "/admins/{uid}": {
+      "schema": {
+        "$ref": "#/entities/AdminUser"
+      },
+      "description": "Store owner RBAC lookup documents keyed by Firebase Auth UID."
+    }
+  }
+}

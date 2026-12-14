@@ -1,11 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Eye, EyeOff, Lock, RefreshCw, Search } from 'lucide-react';
+import { Cloud, Eye, EyeOff, Lock, LogOut, RefreshCw, Search } from 'lucide-react';
 import { formatNgn } from '../lib/catalog';
+import {
+  auth,
+  isAuthorizedAdminUser,
+  onAuthStateChanged,
+  signInStoreAdminWithGoogle,
+  signOutStoreAdmin,
+  type FirebaseUser,
+} from '../lib/firebase';
 import {
   getCachedManualOrders,
   mergeCachedManualOrders,
   saveManualOrderToCache,
 } from '../lib/manual-history-cache';
+import {
+  fetchFirestoreOrders,
+  lookupFirestoreOrder,
+  persistOrderToFirestore,
+} from '../lib/orders.client';
 import { OrderReceiptCard } from '../components/OrderReceiptCard';
 import type { Order } from '../lib/types';
 
@@ -25,6 +38,11 @@ export function OrderLookupPage() {
   const [unlocking, setUnlocking] = useState(false);
   const [pinError, setPinError] = useState('');
 
+  const [authReady, setAuthReady] = useState(false);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [signingInCloud, setSigningInCloud] = useState(false);
+  const [cloudAuthError, setCloudAuthError] = useState('');
+
   const [queryInput, setQueryInput] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [lookupError, setLookupError] = useState('');
@@ -36,6 +54,44 @@ export function OrderLookupPage() {
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState('');
   const [historyFilter, setHistoryFilter] = useState('');
+
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+    });
+    return unsubscribe;
+  }, []);
+
+  const isCloudAdmin = authReady && isAuthorizedAdminUser(firebaseUser);
+
+  const handleCloudSignIn = async () => {
+    setSigningInCloud(true);
+    setCloudAuthError('');
+    try {
+      const user = await signInStoreAdminWithGoogle();
+      if (!isAuthorizedAdminUser(user)) {
+        setCloudAuthError(
+          `Signed in as ${user.email || 'this account'}, which does not have store admin access.`
+        );
+      }
+    } catch (err) {
+      setCloudAuthError(
+        err instanceof Error ? err.message : 'Unable to sign in with Google right now.'
+      );
+    } finally {
+      setSigningInCloud(false);
+    }
+  };
+
+  const handleCloudSignOut = async () => {
+    setCloudAuthError('');
+    try {
+      await signOutStoreAdmin();
+    } catch {
+      // ignore sign out error
+    }
+  };
 
   const handleLock = useCallback((message = '') => {
     try {
@@ -99,19 +155,27 @@ export function OrderLookupPage() {
     }
 
     try {
-      const res = await fetch('/api/orders-history', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.status === 401) {
+      const [serverRes, cloudOrders] = await Promise.all([
+        fetch('/api/orders-history', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        isCloudAdmin ? fetchFirestoreOrders(200) : Promise.resolve([] as Order[]),
+      ]);
+
+      if (serverRes.status === 401) {
         handleLock('Your session expired. Enter the PIN code to continue.');
         return;
       }
-      const data = (await res.json()) as { orders?: Order[]; error?: string };
-      if (!res.ok || !Array.isArray(data.orders)) {
-        throw new Error(data.error || 'Unable to load order history.');
+
+      const serverData = (await serverRes.json()) as { orders?: Order[]; error?: string };
+      const serverOrders = serverRes.ok && Array.isArray(serverData.orders) ? serverData.orders : [];
+
+      if (!serverRes.ok && !isCloudAdmin) {
+        throw new Error(serverData.error || 'Unable to load order history.');
       }
 
-      const { cachedManual, missingOnServer } = mergeCachedManualOrders(data.orders);
+      const combinedSource = [...cloudOrders, ...serverOrders];
+      const { cachedManual, missingOnServer } = mergeCachedManualOrders(combinedSource);
 
       if (missingOnServer.length > 0) {
         try {
@@ -128,12 +192,22 @@ export function OrderLookupPage() {
         }
       }
 
-      const onlineServer = data.orders.filter((ord) => ord.paymentMethod !== 'opay');
+      if (isCloudAdmin) {
+        const cloudNumbers = new Set(cloudOrders.map((o) => o.orderNumber.toUpperCase()));
+        const missingInCloud = [...cachedManual, ...serverOrders].filter(
+          (o) => !cloudNumbers.has(o.orderNumber.toUpperCase())
+        );
+        for (const ord of missingInCloud.slice(0, 15)) {
+          void persistOrderToFirestore(ord).catch(() => {});
+        }
+      }
+
+      const onlineOrders = combinedSource.filter((ord) => ord.paymentMethod !== 'opay');
       const byKey = new Map<string, Order>();
       for (const ord of cachedManual) {
         byKey.set(ord.orderNumber.toUpperCase(), ord);
       }
-      for (const ord of onlineServer) {
+      for (const ord of onlineOrders) {
         byKey.set((ord.paymentReference || ord.orderNumber).toUpperCase(), ord);
       }
       const combined = Array.from(byKey.values()).sort(
@@ -149,15 +223,15 @@ export function OrderLookupPage() {
     } finally {
       setLoadingHistory(false);
     }
-  }, [token, handleLock, historyOrders.length]);
+  }, [token, handleLock, historyOrders.length, isCloudAdmin]);
 
   useEffect(() => {
     if (token && showHistory) {
       void loadHistory();
     }
-    // Intentionally re-fetch whenever history is toggled ON so new manual orders appear immediately
+    // Re-fetch when history drawer is toggled ON or cloud admin sign-in completes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, showHistory]);
+  }, [token, showHistory, isCloudAdmin]);
 
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -170,23 +244,39 @@ export function OrderLookupPage() {
     setLookingUp(true);
     setLookupError('');
     try {
-      const res = await fetch(`/api/orders-lookup?q=${encodeURIComponent(q)}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const [res, cloudMatch] = await Promise.all([
+        fetch(`/api/orders-lookup?q=${encodeURIComponent(q)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        isCloudAdmin ? lookupFirestoreOrder(q).catch(() => null) : Promise.resolve(null),
+      ]);
+
       if (res.status === 401) {
         handleLock('Your session expired. Enter the PIN code to continue.');
         return;
       }
+
+      if (cloudMatch) {
+        if (cloudMatch.paymentMethod === 'opay') {
+          saveManualOrderToCache(cloudMatch);
+        }
+        setSelectedOrder(cloudMatch);
+        return;
+      }
+
       const data = (await res.json()) as { order?: Order; error?: string };
       if (res.ok && data.order) {
         if (data.order.paymentMethod === 'opay') {
           saveManualOrderToCache(data.order);
         }
+        if (isCloudAdmin) {
+          void persistOrderToFirestore(data.order).catch(() => {});
+        }
         setSelectedOrder(data.order);
         return;
       }
 
-      // Fallback check against local manual archive in case serverless cold start wiped /tmp
+      // Fallback check against local manual archive
       const upper = q.toUpperCase();
       const cachedMatch = getCachedManualOrders().find(
         (ord) =>
@@ -203,6 +293,9 @@ export function OrderLookupPage() {
           },
           body: JSON.stringify({ orders: [cachedMatch] }),
         }).catch(() => {});
+        if (isCloudAdmin) {
+          void persistOrderToFirestore(cachedMatch).catch(() => {});
+        }
         return;
       }
 
@@ -417,6 +510,73 @@ export function OrderLookupPage() {
           </div>
         </div>
 
+        {/* Cloud Store Records Access */}
+        <div className="rounded-xl border border-[#1C1410]/12 dark:border-[#F3EBDF]/12 bg-[#FAF5EE] dark:bg-[#1E1814] p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3">
+            <Cloud
+              className={`w-4 h-4 shrink-0 mt-0.5 sm:mt-0 ${
+                isCloudAdmin
+                  ? 'text-[#3D5344] dark:text-[#8FB49B]'
+                  : 'text-[#B85C38] dark:text-[#C6A36A]'
+              }`}
+              aria-hidden="true"
+            />
+            <div className="space-y-0.5 text-xs">
+              {isCloudAdmin ? (
+                <>
+                  <p className="font-semibold text-[#1C1410] dark:text-[#F3EBDF]">
+                    Cloud Orders Synced ({firebaseUser?.email})
+                  </p>
+                  <p className="text-[#5C4E45] dark:text-[#B8AA9B]">
+                    Customer orders from every device are automatically fetched from the database.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="font-semibold text-[#1C1410] dark:text-[#F3EBDF]">
+                    Connect Cloud Orders
+                  </p>
+                  <p className="text-[#5C4E45] dark:text-[#B8AA9B]">
+                    Sign in with your store Google account to look up and sync customer transactions placed on other devices.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {isCloudAdmin ? (
+              <button
+                type="button"
+                onClick={handleCloudSignOut}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 rounded-lg border border-[#1C1410]/15 dark:border-[#F3EBDF]/15 text-xs font-semibold hover:bg-[#1C1410]/5 dark:hover:bg-[#F3EBDF]/5 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Sign Out</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={handleCloudSignIn}
+                disabled={signingInCloud}
+                className="inline-flex items-center gap-1.5 min-h-[38px] px-4 py-1.5 rounded-lg bg-[#3D5344] text-[#FAF5EE] hover:bg-[#314437] disabled:opacity-60 text-xs font-semibold transition-colors cursor-pointer"
+              >
+                <Cloud className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{signingInCloud ? 'Connecting…' : 'Sign in with Google'}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {cloudAuthError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-[#B85C38]/40 bg-[#B85C38]/10 px-4 py-3 text-xs font-medium text-[#1C1410] dark:text-[#F3EBDF]"
+          >
+            {cloudAuthError}
+          </div>
+        )}
+
         <form
           onSubmit={handleLookup}
           className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center"
@@ -574,7 +734,7 @@ export function OrderLookupPage() {
                     <div className="py-10 text-center rounded-xl border border-[#1C1410]/10 dark:border-[#F3EBDF]/10 bg-[#FAF5EE] dark:bg-[#1E1814] space-y-1.5">
                       <p className="font-display text-xl">No manual transfer orders recorded yet.</p>
                       <p className="text-xs text-[#5C4E45] dark:text-[#B8AA9B]">
-                        Manual orders appear here once the customer copies their 4-letter verification code.
+                        Manual orders appear here once a customer confirms payment on checkout.
                       </p>
                     </div>
                   ) : (

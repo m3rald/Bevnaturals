@@ -13,6 +13,7 @@ import { OrderThankYouPage } from './pages/OrderThankYouPage';
 import { AboutPage } from './pages/AboutPage';
 import { ShippingPage } from './pages/ShippingPage';
 import { FaqPage } from './pages/FaqPage';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { OrderLookupPage } from './pages/OrderLookupPage';
 
 function AppRoutes() {
@@ -46,17 +47,19 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <RouterProvider>
-      <StoreProvider>
-        <div className="min-h-screen flex flex-col bg-[#F3EBDF] text-[#1C1410] dark:bg-[#14100D] dark:text-[#F3EBDF]">
-          <Header />
-          <main className="flex-1">
-            <AppRoutes />
-          </main>
-          <Footer />
-          <CartDrawer />
-        </div>
-      </StoreProvider>
-    </RouterProvider>
+    <ErrorBoundary>
+      <RouterProvider>
+        <StoreProvider>
+          <div className="min-h-screen flex flex-col bg-[#F3EBDF] text-[#1C1410] dark:bg-[#14100D] dark:text-[#F3EBDF]">
+            <Header />
+            <main className="flex-1">
+              <AppRoutes />
+            </main>
+            <Footer />
+            <CartDrawer />
+          </div>
+        </StoreProvider>
+      </RouterProvider>
+    </ErrorBoundary>
   );
 }
