@@ -1,3 +1,4 @@
+import { Suspense, lazy } from 'react';
 import { RouterProvider, useRouter } from './lib/router';
 import { StoreProvider } from './lib/cart-context';
 import { Header } from './components/Header';
@@ -8,13 +9,28 @@ import { SessionsPage } from './pages/SessionsPage';
 import { ShopPage } from './pages/ShopPage';
 import { ProductPage } from './pages/ProductPage';
 import { CartPage } from './pages/CartPage';
-import { CheckoutPage } from './pages/CheckoutPage';
-import { OrderThankYouPage } from './pages/OrderThankYouPage';
 import { AboutPage } from './pages/AboutPage';
 import { ShippingPage } from './pages/ShippingPage';
 import { FaqPage } from './pages/FaqPage';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { OrderLookupPage } from './pages/OrderLookupPage';
+
+const CheckoutPage = lazy(() =>
+  import('./pages/CheckoutPage').then((m) => ({ default: m.CheckoutPage }))
+);
+const OrderThankYouPage = lazy(() =>
+  import('./pages/OrderThankYouPage').then((m) => ({ default: m.OrderThankYouPage }))
+);
+const OrderLookupPage = lazy(() =>
+  import('./pages/OrderLookupPage').then((m) => ({ default: m.OrderLookupPage }))
+);
+
+function RouteLoadingFallback() {
+  return (
+    <div className="mx-auto max-w-6xl px-5 sm:px-8 py-20 text-center">
+      <p className="text-sm font-medium text-[#5C4E45] dark:text-[#B8AA9B]">Loading page...</p>
+    </div>
+  );
+}
 
 function AppRoutes() {
   const { pathname } = useRouter();
@@ -30,16 +46,30 @@ function AppRoutes() {
     return <ProductPage slug={slug} />;
   }
   if (cleanPath === '/cart') return <CartPage />;
-  if (cleanPath === '/checkout') return <CheckoutPage />;
+  if (cleanPath === '/checkout') {
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <CheckoutPage />
+      </Suspense>
+    );
+  }
   if (cleanPath.startsWith('/order/')) {
     const orderNumber = decodeURIComponent(cleanPath.slice('/order/'.length));
-    return <OrderThankYouPage orderNumber={orderNumber} />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <OrderThankYouPage orderNumber={orderNumber} />
+      </Suspense>
+    );
   }
   if (cleanPath === '/about') return <AboutPage />;
   if (cleanPath === '/shipping') return <ShippingPage />;
   if (cleanPath === '/faq') return <FaqPage />;
   if (cleanPath === '/order-lookup' || cleanPath === '/lookup' || cleanPath === '/admin') {
-    return <OrderLookupPage />;
+    return (
+      <Suspense fallback={<RouteLoadingFallback />}>
+        <OrderLookupPage />
+      </Suspense>
+    );
   }
 
   return <HomePage />;
