@@ -198,7 +198,7 @@ service cloud.firestore {
 
       // Strict PII isolation: only verified store admins can read or list orders
       allow get: if isValidId(orderNumber) && isAdmin();
-      allow list: if isAdmin() && existing().orderNumber is string;
+      allow list: if isAdmin();
 
       // Admin-only updates with terminal state guard + admin override + affectedKeys allowlist
       allow update: if
@@ -232,7 +232,7 @@ service cloud.firestore {
         get(/databases/$(database)/documents/orders/$(orderNumber)).data.verificationCode == incoming().verificationCode;
 
       allow get: if isValidId(orderNumber) && isAdmin();
-      allow list: if isAdmin() && existing().orderNumber is string;
+      allow list: if isAdmin();
       allow update, delete: if false;
     }
 

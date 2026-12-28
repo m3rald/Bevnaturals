@@ -525,7 +525,11 @@ export function createApiApp(): express.Express {
         return;
       }
 
-      const upper = rawQuery.toUpperCase();
+      const upper = rawQuery
+        .toUpperCase()
+        .replace(/^ORDER\s*(?:NO\.?|NUMBER|#)?\s*/i, '')
+        .replace(/^#/, '')
+        .replace(/\s+/g, '');
       const localOrders = await readOrders();
       let matched =
         localOrders.find((o) => o.orderNumber.toUpperCase() === upper) ||

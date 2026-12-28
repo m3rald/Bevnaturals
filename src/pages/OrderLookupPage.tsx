@@ -17,6 +17,7 @@ import {
 import {
   fetchFirestoreOrders,
   lookupFirestoreOrder,
+  normalizeOrderQuery,
   persistOrderToFirestore,
 } from '../lib/orders.client';
 import { OrderReceiptCard } from '../components/OrderReceiptCard';
@@ -76,9 +77,29 @@ export function OrderLookupPage() {
         );
       }
     } catch (err) {
-      setCloudAuthError(
-        err instanceof Error ? err.message : 'Unable to sign in with Google right now.'
-      );
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const code =
+        err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+      if (code === 'auth/unauthorized-domain' || rawMessage.includes('auth/unauthorized-domain')) {
+        const currentHost =
+          typeof window !== 'undefined' ? window.location.hostname : 'your published domain';
+        setCloudAuthError(
+          `Google Sign-In is not yet enabled for "${currentHost}". In Firebase Console (project steel-victory-f94dm) go to Authentication -> Settings -> Authorized domains -> Add domain, and add "${currentHost}".`
+        );
+      } else if (code === 'auth/popup-blocked' || rawMessage.includes('auth/popup-blocked')) {
+        setCloudAuthError(
+          'Your browser blocked the Google sign-in popup. Please allow popups for this site and tap Sign in with Google again.'
+        );
+      } else if (
+        code === 'auth/popup-closed-by-user' ||
+        rawMessage.includes('auth/popup-closed-by-user')
+      ) {
+        setCloudAuthError('Sign-in window was closed before completing. Please try again.');
+      } else {
+        setCloudAuthError(
+          rawMessage || 'Unable to sign in with Google right now.'
+        );
+      }
     } finally {
       setSigningInCloud(false);
     }
@@ -233,81 +254,130 @@ export function OrderLookupPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, showHistory, isCloudAdmin]);
 
+  const runLookupQuery = useCallback(
+    async (rawInput: string) => {
+      const normalized = normalizeOrderQuery(rawInput);
+      if (!normalized) {
+        setLookupError('Please paste an Order Number (e.g. BN-1041-XXXX) or 4-Letter Code.');
+        return;
+      }
+
+      setLookingUp(true);
+      setLookupError('');
+      let cloudErrorMsg = '';
+      try {
+        const [res, cloudMatch] = await Promise.all([
+          fetch(`/api/orders-lookup?q=${encodeURIComponent(normalized)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
+          isCloudAdmin
+            ? lookupFirestoreOrder(normalized).catch((err) => {
+                cloudErrorMsg = err instanceof Error ? err.message : String(err);
+                try {
+                  const parsed = JSON.parse(cloudErrorMsg) as { error?: string };
+                  if (parsed?.error) cloudErrorMsg = parsed.error;
+                } catch {
+                  // plain message
+                }
+                return null;
+              })
+            : Promise.resolve(null),
+        ]);
+
+        if (res.status === 401) {
+          handleLock('Your session expired. Enter the PIN code to continue.');
+          return;
+        }
+
+        if (cloudMatch) {
+          if (cloudMatch.paymentMethod === 'opay') {
+            saveManualOrderToCache(cloudMatch);
+            void fetch('/api/orders-history/sync', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ orders: [cloudMatch] }),
+            }).catch(() => {});
+          }
+          setSelectedOrder(cloudMatch);
+          return;
+        }
+
+        const data = (await res.json()) as { order?: Order; error?: string };
+        if (res.ok && data.order) {
+          if (data.order.paymentMethod === 'opay') {
+            saveManualOrderToCache(data.order);
+          }
+          if (isCloudAdmin) {
+            void persistOrderToFirestore(data.order).catch(() => {});
+          }
+          setSelectedOrder(data.order);
+          return;
+        }
+
+        // Fallback check against local manual archive
+        const cachedMatch = getCachedManualOrders().find(
+          (ord) =>
+            normalizeOrderQuery(ord.orderNumber) === normalized ||
+            normalizeOrderQuery(ord.verificationCode || '') === normalized
+        );
+        if (cachedMatch) {
+          setSelectedOrder(cachedMatch);
+          void fetch('/api/orders-history/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ orders: [cachedMatch] }),
+          }).catch(() => {});
+          if (isCloudAdmin) {
+            void persistOrderToFirestore(cachedMatch).catch(() => {});
+          }
+          return;
+        }
+
+        if (!isCloudAdmin) {
+          throw new Error(
+            `No order found on this server for "${normalized}". Click "Sign in with Google" above with your store account (oplafem10@gmail.com or adereb18@gmail.com) to search orders saved in the cloud from customer devices.`
+          );
+        }
+
+        if (cloudErrorMsg) {
+          throw new Error(
+            `Could not finish cloud search for "${normalized}" (${cloudErrorMsg}). Please try again.`
+          );
+        }
+
+        throw new Error(
+          res.status === 404
+            ? `No order record found for "${normalized}" in the cloud database or on this server. If the customer ordered on an older link before cloud sync was live, ask them to share their full receipt screenshot showing the products.`
+            : data.error ||
+                `No order record found for "${normalized}" in the cloud database or on this server.`
+        );
+      } catch (err) {
+        setSelectedOrder(null);
+        setLookupError(err instanceof Error ? err.message : 'Unable to look up order.');
+      } finally {
+        setLookingUp(false);
+      }
+    },
+    [token, isCloudAdmin, handleLock]
+  );
+
+  useEffect(() => {
+    if (token && isCloudAdmin && queryInput.trim() && !selectedOrder && lookupError) {
+      void runLookupQuery(queryInput);
+    }
+    // Re-run lookup automatically once the store admin finishes Google Sign-In
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isCloudAdmin]);
+
   const handleLookup = async (e: React.FormEvent) => {
     e.preventDefault();
-    const q = queryInput.trim();
-    if (!q) {
-      setLookupError('Please paste an Order Number (e.g. BN-1041-XXXX) or 4-Letter Code.');
-      return;
-    }
-
-    setLookingUp(true);
-    setLookupError('');
-    try {
-      const [res, cloudMatch] = await Promise.all([
-        fetch(`/api/orders-lookup?q=${encodeURIComponent(q)}`, {
-          headers: { Authorization: `Bearer ${token}` },
-        }),
-        isCloudAdmin ? lookupFirestoreOrder(q).catch(() => null) : Promise.resolve(null),
-      ]);
-
-      if (res.status === 401) {
-        handleLock('Your session expired. Enter the PIN code to continue.');
-        return;
-      }
-
-      if (cloudMatch) {
-        if (cloudMatch.paymentMethod === 'opay') {
-          saveManualOrderToCache(cloudMatch);
-        }
-        setSelectedOrder(cloudMatch);
-        return;
-      }
-
-      const data = (await res.json()) as { order?: Order; error?: string };
-      if (res.ok && data.order) {
-        if (data.order.paymentMethod === 'opay') {
-          saveManualOrderToCache(data.order);
-        }
-        if (isCloudAdmin) {
-          void persistOrderToFirestore(data.order).catch(() => {});
-        }
-        setSelectedOrder(data.order);
-        return;
-      }
-
-      // Fallback check against local manual archive
-      const upper = q.toUpperCase();
-      const cachedMatch = getCachedManualOrders().find(
-        (ord) =>
-          ord.orderNumber.toUpperCase() === upper ||
-          (ord.verificationCode || '').toUpperCase() === upper
-      );
-      if (cachedMatch) {
-        setSelectedOrder(cachedMatch);
-        void fetch('/api/orders-history/sync', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ orders: [cachedMatch] }),
-        }).catch(() => {});
-        if (isCloudAdmin) {
-          void persistOrderToFirestore(cachedMatch).catch(() => {});
-        }
-        return;
-      }
-
-      throw new Error(
-        data.error || 'No verified order found for that Order Number or 4-Letter Code.'
-      );
-    } catch (err) {
-      setSelectedOrder(null);
-      setLookupError(err instanceof Error ? err.message : 'Unable to look up order.');
-    } finally {
-      setLookingUp(false);
-    }
+    await runLookupQuery(queryInput);
   };
 
   const filteredByCodeOrOrderNumber = useMemo(() => {

@@ -30,7 +30,7 @@ import { OrderReceiptCard } from '../components/OrderReceiptCard';
 import { PromoCountdownCard, useLivePromoSnapshot } from '../components/PromoCountdownCard';
 import { saveManualOrderToCache } from '../lib/manual-history-cache';
 import {
-  persistOrderToFirestore,
+  persistOrderToFirestoreWithRetry,
   recordOrderCodeCopyInFirestore,
 } from '../lib/orders.client';
 import type { Order } from '../lib/types';
@@ -196,6 +196,8 @@ export function CheckoutPage() {
 
   const [submitting, setSubmitting] = useState(false);
   const [verifyingPending, setVerifyingPending] = useState(false);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'saving' | 'saved' | 'failed'>('idle');
+  const [cloudSyncError, setCloudSyncError] = useState('');
   const [error, setError] = useState('');
   const [pendingCheckout, setPendingCheckout] = useState<{
     orderNumber: string;
@@ -402,6 +404,18 @@ export function CheckoutPage() {
       saveManualOrderToCache(locallySavedOrder);
       setCompletedOrder(locallySavedOrder);
 
+      if (cloudSyncStatus !== 'saved') {
+        setCloudSyncStatus('saving');
+        setCloudSyncError('');
+        const retryResult = await persistOrderToFirestoreWithRetry(locallySavedOrder, 2);
+        if (retryResult.ok) {
+          setCloudSyncStatus('saved');
+        } else {
+          setCloudSyncStatus('failed');
+          setCloudSyncError(retryResult.error);
+        }
+      }
+
       if (completedOrder.verificationCode) {
         void recordOrderCodeCopyInFirestore(
           completedOrder.orderNumber,
@@ -462,6 +476,34 @@ export function CheckoutPage() {
             Order <span className="font-mono-num">{completedOrder.orderNumber}</span>
           </h1>
         </div>
+
+        {cloudSyncStatus === 'failed' && (
+          <div
+            role="alert"
+            className="rounded-xl border border-[#B85C38]/50 bg-[#B85C38]/10 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#1C1410] dark:text-[#F3EBDF]"
+          >
+            <span>
+              Your order receipt is ready, but cloud backup did not finish yet ({cloudSyncError || 'network issue'}). Tap Retry Save so the store can look up your order number, and send a full screenshot of your items on WhatsApp.
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                setCloudSyncStatus('saving');
+                const retryRes = await persistOrderToFirestoreWithRetry(completedOrder, 2);
+                if (retryRes.ok) {
+                  setCloudSyncStatus('saved');
+                  setCloudSyncError('');
+                } else {
+                  setCloudSyncStatus('failed');
+                  setCloudSyncError(retryRes.error);
+                }
+              }}
+              className="min-h-[36px] px-4 py-1.5 rounded-lg bg-[#B85C38] text-[#FAF5EE] hover:bg-[#9E4C2C] font-semibold whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Retry Save
+            </button>
+          </div>
+        )}
 
         {manualPhase === 'copy_code' ? (
           <section className="rounded-2xl border-2 border-[#B85C38] bg-[#FAF5EE] dark:bg-[#1E1814] p-7 sm:p-9 space-y-6 text-center max-w-xl mx-auto">
@@ -569,10 +611,13 @@ export function CheckoutPage() {
       throw new Error(data.error || 'Payment could not be verified.');
     }
     if (data.order) {
-      try {
-        await persistOrderToFirestore(data.order);
-      } catch (cloudErr) {
-        console.error(cloudErr);
+      const saveRes = await persistOrderToFirestoreWithRetry(data.order, 2);
+      if (saveRes.ok) {
+        setCloudSyncStatus('saved');
+        setCloudSyncError('');
+      } else {
+        setCloudSyncStatus('failed');
+        setCloudSyncError(saveRes.error);
       }
     }
     clearBag();
@@ -740,10 +785,14 @@ export function CheckoutPage() {
       }
 
       saveManualOrderToCache(data.order);
-      try {
-        await persistOrderToFirestore(data.order);
-      } catch (cloudErr) {
-        console.error(cloudErr);
+      setCloudSyncStatus('saving');
+      setCloudSyncError('');
+      const saveRes = await persistOrderToFirestoreWithRetry(data.order, 3);
+      if (saveRes.ok) {
+        setCloudSyncStatus('saved');
+      } else {
+        setCloudSyncStatus('failed');
+        setCloudSyncError(saveRes.error);
       }
       setCompletedOrder(data.order);
       clearBag();

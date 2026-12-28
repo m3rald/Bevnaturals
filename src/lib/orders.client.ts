@@ -197,6 +197,15 @@ function mapSnapshotToOrder(docId: string, data: Record<string, unknown>): Order
   };
 }
 
+export function normalizeOrderQuery(raw: string): string {
+  return (raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/^ORDER\s*(?:NO\.?|NUMBER|#)?\s*/i, '')
+    .replace(/^#/, '')
+    .replace(/\s+/g, '');
+}
+
 export async function persistOrderToFirestore(order: Order): Promise<void> {
   const { orderNumber, payload } = buildSanitizedOrderDoc(order);
   const path = `orders/${orderNumber}`;
@@ -205,6 +214,25 @@ export async function persistOrderToFirestore(order: Order): Promise<void> {
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+export async function persistOrderToFirestoreWithRetry(
+  order: Order,
+  maxAttempts = 3
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  let lastError = 'Unable to save order to cloud database.';
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await persistOrderToFirestore(order);
+      return { ok: true };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 600 * attempt));
+      }
+    }
+  }
+  return { ok: false, error: lastError };
 }
 
 export async function recordOrderCodeCopyInFirestore(
@@ -246,7 +274,7 @@ export async function fetchFirestoreOrders(limitCount = 200): Promise<Order[]> {
 
 export async function lookupFirestoreOrder(rawQuery: string): Promise<Order | null> {
   if (!auth.currentUser) return null;
-  const upper = rawQuery.trim().toUpperCase();
+  const upper = normalizeOrderQuery(rawQuery);
   if (!upper) return null;
 
   // 1. Direct lookup by document ID (Order Number)
@@ -262,7 +290,7 @@ export async function lookupFirestoreOrder(rawQuery: string): Promise<Order | nu
     }
   }
 
-  // 2. Lookup by 4-letter verification code
+  // 2. Lookup by 4-letter verification code or orderNumber field
   const listPath = 'orders';
   try {
     const byCodeQuery = query(
